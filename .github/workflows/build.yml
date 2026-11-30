@@ -1,0 +1,707 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: settings.gradle
+        run: |
+          mkdir -p "$(dirname 'settings.gradle')"
+          cat > 'settings.gradle' <<'FILE_END'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'fish'
+          include ':app'
+          FILE_END
+      - name: build.gradle
+        run: |
+          mkdir -p "$(dirname 'app/build.gradle')"
+          cat > 'app/build.gradle' <<'FILE_END'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'ru.fish.clicker'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'ru.fish.clicker'
+                  minSdk 28
+                  targetSdk 35
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              lint { checkReleaseBuilds false }
+          }
+          FILE_END
+      - name: AndroidManifest.xml
+        run: |
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'FILE_END'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <application android:label="Рыбалка-кликер" android:icon="@android:drawable/ic_menu_view">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".CaptureService" android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+                  <service android:name=".ClickService" android:exported="true" android:label="Рыбалка-кликер"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/service" />
+                  </service>
+              </application>
+          </manifest>
+          FILE_END
+      - name: service.xml
+        run: |
+          mkdir -p "$(dirname 'app/src/main/res/xml/service.xml')"
+          cat > 'app/src/main/res/xml/service.xml' <<'FILE_END'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true" />
+          FILE_END
+      - name: Brain.java
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/ru/fish/clicker/Brain.java')"
+          cat > 'app/src/main/java/ru/fish/clicker/Brain.java' <<'FILE_END'
+          package ru.fish.clicker;
+
+          import java.util.ArrayList;
+
+          /** Поиск белой полоски и зоны подсечки + расчёт момента нажатия. Без зависимостей от Android. */
+          public class Brain {
+              public interface Pixels { int rgb(int x, int y); }
+
+              private int w, h, cx = -1, misses;
+              private double s = 1;
+              private long frame;
+
+              private final ArrayList<double[]> line = new ArrayList<>();
+              private final ArrayList<double[]> zone = new ArrayList<>();
+              private int dir;
+              private boolean locked;
+              private double lockedUntil, lastT = -1, gap = 17;
+              public boolean visible;
+
+              public void reset(int width, int height) {
+                  w = width; h = height; s = height / 1080.0; cx = -1;
+                  clear();
+              }
+
+              private void clear() { line.clear(); zone.clear(); dir = 0; locked = false; lastT = -1; visible = false; }
+
+              private int px(double v) { return (int) Math.round(v * s); }
+
+              private static boolean white(int c) {
+                  return ((c >> 16) & 255) > 215 && ((c >> 8) & 255) > 215 && (c & 255) > 215;
+              }
+
+              private static boolean orange(int c) {
+                  int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                  return r > 200 && g > 90 && g < 232 && b < 120 && r - b > 110;
+              }
+
+              /** Центр белой полоски по вертикали или -1. */
+              private double findLine(Pixels p, int c) {
+                  int l = c - px(33), r = c + px(33), ol = c - px(52), or = c + px(52);
+                  if (ol < 0 || or >= w) return -1;
+                  int start = -1, end = Math.min(h - 1, px(975));
+                  for (int y = px(430); y <= end; y++) {
+                      boolean on = white(p.rgb(l, y)) && white(p.rgb(r, y))
+                              && !white(p.rgb(ol, y)) && !white(p.rgb(or, y));
+                      if (on && start < 0) start = y;
+                      if (!on && start >= 0) {
+                          int n = y - start;
+                          if (n >= px(3) && n <= px(14)) return (start + y - 1) / 2.0;
+                          start = -1;
+                      }
+                  }
+                  return -1;
+              }
+
+              /** {верх, низ} оранжево-жёлтой зоны или null. Белая полоска внутри зоны не мешает. */
+              private int[] findZone(Pixels p, int c, double ly) {
+                  int x = c - px(18), best = 0, a = -1, last = -1;
+                  int[] res = null;
+                  int end = Math.min(h - 1, px(950));
+                  for (int y = px(458); y <= end + 1; y++) {
+                      boolean on = false;
+                      if (y <= end) {
+                          int col = p.rgb(x, y);
+                          on = orange(col) || (a >= 0 && Math.abs(y - ly) <= px(6));
+                      }
+                      if (on) {
+                          if (a < 0 || y - last > px(10)) a = y;
+                          last = y;
+                          if (last - a > best) { best = last - a; res = new int[]{a, last}; }
+                      }
+                  }
+                  return best >= px(10) && best <= px(320) ? res : null;
+              }
+
+              /** Ищет шкалу на экране: горизонтальный белый отрезок нужной длины рядом с оранжевой зоной. */
+              private int locate(Pixels p) {
+                  int y1 = Math.min(h - 1, px(975));
+                  for (int y = px(450); y <= y1; y += Math.max(1, px(3))) {
+                      for (int x = 0; x < w * 6 / 10; x += Math.max(1, px(12))) {
+                          if (!white(p.rgb(x, y))) continue;
+                          int a = x, b = x;
+                          while (a > 0 && x - a < px(100) && white(p.rgb(a - 1, y))) a--;
+                          while (b < w - 1 && b - x < px(100) && white(p.rgb(b + 1, y))) b++;
+                          int len = b - a + 1;
+                          if (len >= px(64) && len <= px(90)) {
+                              int c = (a + b) / 2;
+                              double ly = findLine(p, c);
+                              if (ly >= 0 && findZone(p, c, ly) != null) return c;
+                          }
+                          x = b;
+                      }
+                  }
+                  return -1;
+              }
+
+              /**
+               * @param t       время кадра, мс
+               * @param latency задержка от решения до срабатывания нажатия в игре, мс
+               * @return через сколько мс после времени t нажать, или -1
+               */
+              public double process(Pixels p, double t, double latency) {
+                  frame++;
+                  if (cx < 0) {
+                      if (frame % 3 != 0) return -1;
+                      cx = locate(p);
+                      if (cx < 0) return -1;
+                      misses = 0;
+                  }
+                  double ly = findLine(p, cx);
+                  int[] z = ly < 0 ? null : findZone(p, cx, ly);
+                  if (z == null) {
+                      visible = false;
+                      if (++misses > 30) { cx = -1; clear(); }
+                      return -1;
+                  }
+                  misses = 0;
+                  visible = true;
+                  return decide(t, ly, z[0], z[1], latency);
+              }
+
+              private double decide(double t, double ly, int top, int bot, double latency) {
+                  if (lastT >= 0) {
+                      double d = t - lastT;
+                      if (d <= 0) return -1;
+                      if (d > 200) clear(); else gap = 0.8 * gap + 0.2 * d;
+                  }
+                  visible = true;
+                  lastT = t;
+                  if (!line.isEmpty()) {
+                      double dy = ly - line.get(line.size() - 1)[1];
+                      int nd = dy > 1.5 ? 1 : dy < -1.5 ? -1 : 0;
+                      if (nd != 0) {
+                          if (dir != 0 && nd != dir) {
+                              double[] prev = line.get(line.size() - 1);
+                              line.clear(); line.add(prev);
+                          }
+                          dir = nd;
+                      }
+                  }
+                  double half = (bot - top) / 2.0;
+                  line.add(new double[]{t, ly});
+                  zone.add(new double[]{t, (top + bot) / 2.0});
+                  trim(line, t, 140); trim(zone, t, 120);
+
+                  double zc = zone.get(zone.size() - 1)[1];
+                  if (locked) {
+                      if (t >= lockedUntil && Math.abs(ly - zc) > half) locked = false;
+                      else return -1;
+                  }
+                  if (line.size() < 3) return -1;
+                  double v = slope(line), zv = slope(zone);
+                  if (Math.abs(v) < 0.08 * s) return -1; // полоска стоит на месте
+                  double[] lf = fit(line, t, v);
+                  double y0 = lf[0], z0 = fit(zone, t, zv)[0];
+
+                  double window = Math.min(gap, 40) + 4;
+                  double prevD = diff(y0, v, z0, zv, latency, half);
+                  for (double tau = 1; tau <= window; tau += 1) {
+                      double d = diff(y0, v, z0, zv, latency + tau, half);
+                      if (d == 0 || d * prevD < 0) return fire(t, tau, latency);
+                      prevD = d;
+                  }
+                  // Центр уже пройден (например, сразу после разворота), но полоска ещё глубоко в зоне
+                  double d0 = diff(y0, v, z0, zv, latency, half), d1 = diff(y0, v, z0, zv, latency + 2, half);
+                  if (Math.abs(d0) < half * 0.3 && Math.abs(d1) > Math.abs(d0)) return fire(t, 0, latency);
+                  return -1;
+              }
+
+              private double fire(double t, double delay, double latency) {
+                  locked = true;
+                  lockedUntil = t + delay + latency + 200;
+                  return delay;
+              }
+
+              private double diff(double y, double v, double z, double zv, double dt, double half) {
+                  double lo = 466 * s, hi = 939 * s, len = hi - lo;
+                  double u = (y + v * dt - lo) % (2 * len);
+                  if (u < 0) u += 2 * len;
+                  double ly = lo + (u > len ? 2 * len - u : u);
+                  double zc = Math.max(lo + half - 4 * s, Math.min(hi - half + 4 * s, z + zv * dt));
+                  return ly - zc;
+              }
+
+              private static void trim(ArrayList<double[]> a, double t, double age) {
+                  while (a.size() > 3 && t - a.get(0)[0] > age) a.remove(0);
+              }
+
+              private static double slope(ArrayList<double[]> a) {
+                  double mt = 0, my = 0;
+                  for (double[] q : a) { mt += q[0]; my += q[1]; }
+                  mt /= a.size(); my /= a.size();
+                  double n = 0, d = 0;
+                  for (double[] q : a) { n += (q[0] - mt) * (q[1] - my); d += (q[0] - mt) * (q[0] - mt); }
+                  return d > 0 ? n / d : 0;
+              }
+
+              /** Сглаженное положение в момент t. */
+              private static double[] fit(ArrayList<double[]> a, double t, double v) {
+                  double sum = 0;
+                  for (double[] q : a) sum += q[1] + v * (t - q[0]);
+                  return new double[]{sum / a.size()};
+              }
+          }
+          FILE_END
+      - name: MainActivity.java
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/ru/fish/clicker/MainActivity.java')"
+          cat > 'app/src/main/java/ru/fish/clicker/MainActivity.java' <<'FILE_END'
+          package ru.fish.clicker;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.media.projection.MediaProjectionConfig;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  l.setPadding(48, 160, 48, 96);
+                  TextView t = new TextView(this);
+                  t.setTextSize(17);
+                  t.setText("Рыбалка-кликер\n\n1. Включите службу «Рыбалка-кликер» в спец. возможностях.\n"
+                          + "2. Нажмите «Запустить» и разрешите запись всего экрана.\n"
+                          + "3. Откройте игру и нажмите ▶ на панели.\n");
+                  l.addView(t);
+                  button(l, "1. Спец. возможности", v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  button(l, "2. Запустить", v -> {
+                      if (ClickService.instance == null) {
+                          Toast.makeText(this, "Сначала включите службу (кнопка 1)", Toast.LENGTH_LONG).show();
+                          return;
+                      }
+                      MediaProjectionManager m = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                      Intent i = Build.VERSION.SDK_INT >= 34
+                              ? m.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                              : m.createScreenCaptureIntent();
+                      startActivityForResult(i, 1);
+                  });
+                  ScrollView s = new ScrollView(this);
+                  s.addView(l);
+                  setContentView(s);
+              }
+
+              private void button(LinearLayout l, String text, View.OnClickListener c) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setOnClickListener(c);
+                  l.addView(b);
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (req != 1 || res != RESULT_OK || data == null) return;
+                  startForegroundService(new Intent(this, CaptureService.class).putExtra("code", res).putExtra("data", data));
+                  moveTaskToBack(true);
+              }
+          }
+          FILE_END
+      - name: CaptureService.java
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/ru/fish/clicker/CaptureService.java')"
+          cat > 'app/src/main/java/ru/fish/clicker/CaptureService.java' <<'FILE_END'
+          package ru.fish.clicker;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.PixelFormat;
+          import android.graphics.Point;
+          import android.hardware.display.DisplayManager;
+          import android.hardware.display.VirtualDisplay;
+          import android.media.Image;
+          import android.media.ImageReader;
+          import android.media.projection.MediaProjection;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.HandlerThread;
+          import android.os.IBinder;
+          import android.os.Process;
+          import android.view.Display;
+          import java.nio.ByteBuffer;
+
+          public class CaptureService extends Service {
+              static volatile boolean active;
+              static volatile int latency = 60;
+
+              private HandlerThread thread;
+              private Handler handler;
+              private MediaProjection projection;
+              private VirtualDisplay virtual;
+              private ImageReader reader;
+              private DisplayManager displays;
+              private final Brain brain = new Brain();
+              private int width, height;
+              private boolean wasActive;
+
+              private final DisplayManager.DisplayListener rotation = new DisplayManager.DisplayListener() {
+                  public void onDisplayAdded(int id) { }
+                  public void onDisplayRemoved(int id) { }
+                  public void onDisplayChanged(int id) { if (id == Display.DEFAULT_DISPLAY) configure(); }
+              };
+
+              @Override
+              public IBinder onBind(Intent i) { return null; }
+
+              @Override
+              public int onStartCommand(Intent i, int flags, int id) {
+                  if (i == null) { stopSelf(); return START_NOT_STICKY; }
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel("c", "Захват экрана", NotificationManager.IMPORTANCE_LOW));
+                  Notification n = new Notification.Builder(this, "c")
+                          .setContentTitle("Рыбалка-кликер работает")
+                          .setSmallIcon(android.R.drawable.ic_menu_view).build();
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                  else startForeground(1, n);
+                  if (projection != null) return START_NOT_STICKY;
+
+                  thread = new HandlerThread("capture", Process.THREAD_PRIORITY_URGENT_DISPLAY);
+                  thread.start();
+                  handler = new Handler(thread.getLooper());
+                  MediaProjectionManager m = getSystemService(MediaProjectionManager.class);
+                  @SuppressWarnings("deprecation")
+                  Intent data = i.getParcelableExtra("data");
+                  projection = m.getMediaProjection(i.getIntExtra("code", 0), data);
+                  if (projection == null) { stopSelf(); return START_NOT_STICKY; }
+                  projection.registerCallback(new MediaProjection.Callback() {
+                      @Override
+                      public void onStop() { stopSelf(); }
+                  }, handler);
+                  displays = getSystemService(DisplayManager.class);
+                  displays.registerDisplayListener(rotation, handler);
+                  handler.post(this::configure);
+                  if (ClickService.instance != null) ClickService.instance.showPanel();
+                  return START_NOT_STICKY;
+              }
+
+              /** Создаёт захват под текущий размер экрана (вызывается и при повороте). */
+              @SuppressWarnings("deprecation")
+              private void configure() {
+                  if (projection == null) return;
+                  Point p = new Point();
+                  displays.getDisplay(Display.DEFAULT_DISPLAY).getRealSize(p);
+                  if (p.x == width && p.y == height) return;
+                  width = p.x;
+                  height = p.y;
+                  brain.reset(width, height);
+                  ImageReader old = reader;
+                  reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
+                  reader.setOnImageAvailableListener(this::onFrame, handler);
+                  int dpi = getResources().getDisplayMetrics().densityDpi;
+                  if (virtual == null) {
+                      virtual = projection.createVirtualDisplay("fish", width, height, dpi,
+                              DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, handler);
+                  } else {
+                      virtual.resize(width, height, dpi);
+                      virtual.setSurface(reader.getSurface());
+                  }
+                  if (old != null) old.close();
+              }
+
+              private void onFrame(ImageReader r) {
+                  if (r != reader) return;
+                  try (Image img = r.acquireLatestImage()) {
+                      if (img == null) return;
+                      if (!active || width < height) { wasActive = false; return; }
+                      if (!wasActive) { brain.reset(width, height); wasActive = true; }
+                      Image.Plane plane = img.getPlanes()[0];
+                      ByteBuffer buf = plane.getBuffer();
+                      int row = plane.getRowStride(), step = plane.getPixelStride();
+                      long now = System.nanoTime();
+                      double age = (now - img.getTimestamp()) / 1e6;
+                      double t = now / 1e6;
+                      if (age >= 0 && age < 100) t -= age;
+                      double delay = brain.process((x, y) -> {
+                          int o = y * row + x * step;
+                          return (buf.get(o) & 255) << 16 | (buf.get(o + 1) & 255) << 8 | (buf.get(o + 2) & 255);
+                      }, t, latency);
+                      ClickService c = ClickService.instance;
+                      if (c == null) return;
+                      if (delay >= 0) c.tapAt(t + delay);
+                      c.status(brain.visible);
+                  }
+              }
+
+              @Override
+              public void onDestroy() {
+                  active = false;
+                  if (displays != null) displays.unregisterDisplayListener(rotation);
+                  if (virtual != null) virtual.release();
+                  MediaProjection p = projection;
+                  projection = null;
+                  if (p != null) p.stop();
+                  if (thread != null) thread.quitSafely();
+                  if (ClickService.instance != null) ClickService.instance.hidePanel();
+                  super.onDestroy();
+              }
+          }
+          FILE_END
+      - name: ClickService.java
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/ru/fish/clicker/ClickService.java')"
+          cat > 'app/src/main/java/ru/fish/clicker/ClickService.java' <<'FILE_END'
+          package ru.fish.clicker;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.graphics.Path;
+          import android.graphics.PixelFormat;
+          import android.graphics.Point;
+          import android.hardware.display.DisplayManager;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.Display;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          /** Нажимает на экран и показывает панель управления поверх игры. */
+          public class ClickService extends AccessibilityService {
+              static volatile ClickService instance;
+
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private WindowManager wm;
+              private SharedPreferences prefs;
+              private View panel, marker;
+              private TextView toggle, delayText, state;
+              private volatile float tx, ty;
+              private Boolean lastSeen;
+              private int taps;
+
+              @Override
+              protected void onServiceConnected() {
+                  instance = this;
+                  wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  prefs = getSharedPreferences("p", MODE_PRIVATE);
+                  tx = prefs.getFloat("tx", 0.62f);
+                  ty = prefs.getFloat("ty", 0.45f);
+                  CaptureService.latency = prefs.getInt("lat", 60);
+              }
+
+              @Override
+              public void onAccessibilityEvent(AccessibilityEvent e) { }
+
+              @Override
+              public void onInterrupt() { }
+
+              @Override
+              public boolean onUnbind(Intent i) {
+                  hidePanel();
+                  instance = null;
+                  stopService(new Intent(this, CaptureService.class));
+                  return false;
+              }
+
+              @SuppressWarnings("deprecation")
+              private Point screen() {
+                  Point p = new Point();
+                  getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY).getRealSize(p);
+                  return p;
+              }
+
+              /** @param whenMs момент нажатия по часам System.nanoTime(), мс */
+              void tapAt(double whenMs) {
+                  long wait = Math.max(0, Math.round(whenMs - System.nanoTime() / 1e6));
+                  main.postDelayed(() -> {
+                      if (!CaptureService.active) return;
+                      Point s = screen();
+                      Path path = new Path();
+                      path.moveTo(tx * s.x, ty * s.y);
+                      dispatchGesture(new GestureDescription.Builder()
+                              .addStroke(new GestureDescription.StrokeDescription(path, 0, 20)).build(), null, null);
+                      taps++;
+                      lastSeen = null;
+                  }, wait);
+              }
+
+              void status(boolean seen) {
+                  main.post(() -> {
+                      if (state == null || (lastSeen != null && lastSeen == seen)) return;
+                      lastSeen = seen;
+                      state.setText((seen ? "● вижу " : "○ ищу ") + taps);
+                      state.setTextColor(seen ? Color.GREEN : Color.LTGRAY);
+                  });
+              }
+
+              private WindowManager.LayoutParams params(int w, int h) {
+                  WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, h,
+                          WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                  | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                          PixelFormat.TRANSLUCENT);
+                  p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                  return p;
+              }
+
+              private TextView item(LinearLayout l, String text, View.OnClickListener c) {
+                  TextView v = new TextView(this);
+                  v.setText(text);
+                  v.setTextColor(Color.LTGRAY);
+                  v.setTextSize(16);
+                  v.setPadding(22, 16, 22, 16);
+                  v.setOnClickListener(c);
+                  l.addView(v);
+                  return v;
+              }
+
+              void showPanel() {
+                  main.post(() -> {
+                      if (panel != null) return;
+                      LinearLayout l = new LinearLayout(this);
+                      l.setBackgroundColor(0xCC000000);
+                      l.setGravity(Gravity.CENTER_VERTICAL);
+                      toggle = item(l, "▶", v -> {
+                          removeMarker();
+                          CaptureService.active = !CaptureService.active;
+                          toggle.setText(CaptureService.active ? "❚❚" : "▶");
+                          lastSeen = null;
+                      });
+                      item(l, "−", v -> changeDelay(-10));
+                      delayText = item(l, CaptureService.latency + " мс", null);
+                      item(l, "+", v -> changeDelay(10));
+                      item(l, "◎", v -> { if (marker == null) showMarker(); else removeMarker(); });
+                      state = item(l, "пауза", null);
+                      item(l, "✕", v -> stopService(new Intent(this, CaptureService.class)));
+                      WindowManager.LayoutParams p = params(WindowManager.LayoutParams.WRAP_CONTENT,
+                              WindowManager.LayoutParams.WRAP_CONTENT);
+                      // Сверху посередине-справа: не закрывает шкалу и точку нажатия
+                      p.gravity = Gravity.TOP | Gravity.END;
+                      p.x = 300;
+                      p.y = 170;
+                      panel = l;
+                      wm.addView(panel, p);
+                  });
+              }
+
+              private void changeDelay(int d) {
+                  CaptureService.latency = Math.max(0, Math.min(250, CaptureService.latency + d));
+                  prefs.edit().putInt("lat", CaptureService.latency).apply();
+                  delayText.setText(CaptureService.latency + " мс");
+              }
+
+              /** Перетаскиваемый кружок: показывает, куда будет нажимать кликер. */
+              private void showMarker() {
+                  CaptureService.active = false;
+                  toggle.setText("▶");
+                  final int size = 120;
+                  TextView v = new TextView(this);
+                  v.setText("◎");
+                  v.setTextSize(30);
+                  v.setTextColor(Color.CYAN);
+                  v.setGravity(Gravity.CENTER);
+                  v.setBackgroundColor(0x66000000);
+                  final WindowManager.LayoutParams p = params(size, size);
+                  p.gravity = Gravity.TOP | Gravity.LEFT;
+                  Point s = screen();
+                  p.x = Math.round(tx * s.x) - size / 2;
+                  p.y = Math.round(ty * s.y) - size / 2;
+                  v.setOnTouchListener((view, e) -> {
+                      if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                          Point now = screen();
+                          p.x = Math.round(e.getRawX()) - size / 2;
+                          p.y = Math.round(e.getRawY()) - size / 2;
+                          tx = Math.max(0.02f, Math.min(0.98f, e.getRawX() / now.x));
+                          ty = Math.max(0.02f, Math.min(0.98f, e.getRawY() / now.y));
+                          prefs.edit().putFloat("tx", tx).putFloat("ty", ty).apply();
+                          wm.updateViewLayout(view, p);
+                      }
+                      return true;
+                  });
+                  marker = v;
+                  wm.addView(marker, p);
+              }
+
+              private void removeMarker() {
+                  if (marker != null) wm.removeView(marker);
+                  marker = null;
+              }
+
+              void hidePanel() {
+                  main.post(() -> {
+                      removeMarker();
+                      if (panel != null) wm.removeView(panel);
+                      panel = null;
+                      state = null;
+                  });
+              }
+          }
+          FILE_END
+      - name: Build
+        run: |
+          echo 'android.useAndroidX=true' > gradle.properties
+          gradle --no-daemon :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk fish-clicker.apk
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$GITHUB_RUN_NUMBER" fish-clicker.apk --repo "$GITHUB_REPOSITORY" --title "APK $GITHUB_RUN_NUMBER" --notes "APK"
